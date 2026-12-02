@@ -115,11 +115,45 @@ function _webform_render_esign($component, $value = NULL, $filter = TRUE) {
     $form_item['#default_value'] = array(
       'signer_name' => $value['signer_name'] ?? '',
       'signer_title' => $value['signer_title'] ?? '',
-      'esignature' => $value['esignature'],
+      'esignature' => $value['esignature'] ?? '',
+      // Lets the element keep the original signing time when unchanged.
+      'created' => $value['created'] ?? NULL,
     );
   }
 
   return $form_item;
+}
+
+/**
+ * Implements _webform_submit_component().
+ *
+ * Webform calls this for every page step, Previous included, and before
+ * saving. Its Previous button skips the deferred validation that runs
+ * esign_signature_validate(), so the value is cleaned here as well: known
+ * keys only, an invalid signature dropped, the signer fields cut to length,
+ * and a signing time whenever there is a signature. Webform's data column is
+ * NOT NULL, so an empty value is stored as ''.
+ */
+function _webform_submit_esign($component, $value) {
+  $clean = array();
+  foreach (array('esignature', 'signer_name', 'signer_title') as $key) {
+    $clean[$key] = is_array($value) && isset($value[$key]) && is_string($value[$key]) ? $value[$key] : '';
+  }
+  if ($clean['esignature'] !== '' && !esign_signature_is_valid($clean['esignature'])) {
+    $clean['esignature'] = '';
+    watchdog('esign', 'An invalid signature in webform component %name was not saved.', array(
+      '%name' => $component['name'],
+    ), WATCHDOG_WARNING);
+  }
+  $clean['signer_name'] = truncate_utf8($clean['signer_name'], 255);
+  $clean['signer_title'] = truncate_utf8($clean['signer_title'], 255);
+  if ($clean['esignature'] === '') {
+    $clean['created'] = '';
+  }
+  else {
+    $clean['created'] = is_array($value) && !empty($value['created']) ? (int) $value['created'] : REQUEST_TIME;
+  }
+  return $clean;
 }
 
 /**
@@ -131,12 +165,11 @@ function _webform_display_esign($component, $value, $format = 'html') {
     '#weight' => $component['weight'],
     '#theme' => 'webform_display_esign',
     '#theme_wrappers' => $format == 'html' ? array('webform_element') : array('webform_element_text'),
-  //  '#post_render' => array('webform_element_wrapper'),
     '#field_prefix' => $component['extra']['field_prefix'],
     '#field_suffix' => $component['extra']['field_suffix'],
     '#component' => $component,
     '#format' => $format,
-    '#value' => isset($value) ? esign_webform_display_format($value) : '',
+    '#value' => isset($value) ? $value : array(),
   );
 }
 
@@ -183,13 +216,38 @@ function esign_webform_webform_validation_validate($validator_name, $items, $com
 }
 
 /**
- * Format the output of data for this component.
+ * Returns a submitted signature for display: HTML, or text for e-mails.
+ *
+ * Registered through _webform_theme_esign().
+ *
+ * @param array $variables
+ *   An associative array containing:
+ *   - element: The display element; #value is the submitted value array and
+ *     #format is 'html' or 'text'.
+ *
+ * @return string
+ *   The signature as HTML, or a one-line text summary.
  */
-function theme_webform_display_esign($variables) {
-  // TODO: Should this theme webform_display_esign be declared in hook_theme()?
+function theme_webform_display_esign(array $variables) {
   $element = $variables['element'];
-  $value = $element['#format'] == 'html' ? $element['#value'] : $element['#value'];
-  return $value !== '' ? $value : '';
+  $value = is_array($element['#value']) ? $element['#value'] : array();
+  if (empty($value)) {
+    return '';
+  }
+  if ($element['#format'] == 'html') {
+    return esign_webform_display_format($value);
+  }
+  // Plain text e-mails cannot show the image.
+  $summary = array(!empty($value['esignature']) ? t('Signed') : t('Not signed'));
+  foreach (array('signer_name', 'signer_title') as $key) {
+    if (!empty($value[$key])) {
+      $summary[] = $value[$key];
+    }
+  }
+  if (!empty($value['created'])) {
+    $summary[] = format_date($value['created'], 'short');
+  }
+  return implode(', ', $summary);
 }
 
 /**
@@ -278,27 +336,21 @@ function _webform_csv_data_esign($component, $export_options, $value) {
 }
 
 /**
- * Format esign component data to display as 12345678-123456-1.
+ * Returns the HTML for a submitted signature.
+ *
+ * @param array $value
+ *   The submitted value: esignature, signer_name, signer_title, created.
+ *
+ * @return string
+ *   The signature image, signer and date, as the field formatter shows them.
  */
-function esign_webform_display_format($value) {
-  $signer_name = '';
-  $signer_title = '';
-
-  if (isset($value['signer_name'])) {
-    $signer_name = $value['signer_name'];
-  }
-
-  if (isset($value['signer_title'])) {
-    $signer_title = $value['signer_title'];
-  }
-
-  $value = t('<div class="esignature"><img src="@signature" alt="@signer_name" /></div><div class="signer_name">@signer_name</div><div class="signer_title">@signer_title</div><div class="created">@created</div><br/>', array(
-    '@signature' => $value['esignature'],
-    '@signer_name' => $signer_name,
-    '@signer_title' => $signer_title,
-    '@created' => format_date($value['created']),
+function esign_webform_display_format(array $value) {
+  return theme('esign_signature', array(
+    'esignature' => isset($value['esignature']) ? (string) $value['esignature'] : '',
+    'signer_name' => isset($value['signer_name']) ? (string) $value['signer_name'] : '',
+    'signer_title' => isset($value['signer_title']) ? (string) $value['signer_title'] : '',
+    'created' => !empty($value['created']) ? (int) $value['created'] : NULL,
   ));
-  return $value;
 }
 
 /**
@@ -308,7 +360,7 @@ function esign_webform_signature_signed($items, $rule) {
   $errors = array();
 
   foreach ($items as $key => $value) {
-    if (!$value['esignature']) {
+    if (empty($value['esignature'])) {
       $errors[$key] = _webform_validation_i18n_error_message($rule);
     }
   }
@@ -321,7 +373,7 @@ function esign_webform_signature_signed($items, $rule) {
  */
 function esign_webform_validate_esign($form_element, &$form_state) {
   $error = FALSE;
-  if ($form_element['#required'] && !$form_element['#value']['esignature']) {
+  if (!empty($form_element['#required']) && empty($form_element['#value']['esignature'])) {
     $error = TRUE;
     form_error($form_element, t('A signature is required.'));
   }

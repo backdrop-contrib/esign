@@ -5,5 +5,3 @@ type = module
 package = E-Signature
 dependencies[] = esign
 dependencies[] = webform (4.x)
-dependencies[] = webform_validation
-version = 1.x-1.17.1

@@ -8,6 +8,43 @@
  */
 
 /**
+ * Largest signature accepted, in bytes of data URL (2 MB).
+ */
+define('ESIGN_MAX_LENGTH', 2097152);
+
+/**
+ * Implements hook_library_info().
+ *
+ * Signature Pad is shipped with the module rather than loaded from a CDN, so
+ * visitors' browsers make no third-party request and the version is fixed.
+ */
+function esign_library_info() {
+  $path = backdrop_get_path('module', 'esign');
+  $libraries['signature_pad'] = array(
+    'title' => 'Signature Pad',
+    'website' => 'https://github.com/szimek/signature_pad',
+    'version' => '5.1.8',
+    'js' => array(
+      $path . '/library/signature_pad/signature_pad.umd.min.js' => array(),
+    ),
+  );
+  $libraries['esign'] = array(
+    'title' => 'E-Sign',
+    'website' => 'https://github.com/backdrop-contrib/esign',
+    // NULL so the file is cache-busted on every cache flush.
+    'version' => NULL,
+    'js' => array(
+      $path . '/js/esign.js' => array(),
+    ),
+    'dependencies' => array(
+      array('system', 'jquery.once'),
+      array('esign', 'signature_pad'),
+    ),
+  );
+  return $libraries;
+}
+
+/**
  * Implements hook_field_info().
  */
 function esign_field_info() {
@@ -17,6 +54,22 @@ function esign_field_info() {
       'description' => t('An electronic signature'),
       'default_widget' => 'esign_signature_widget',
       'default_formatter' => 'esign_formatter',
+    ),
+  );
+}
+
+/**
+ * Implements hook_theme().
+ */
+function esign_theme() {
+  return array(
+    'esign_signature' => array(
+      'variables' => array(
+        'esignature' => '',
+        'signer_name' => '',
+        'signer_title' => '',
+        'created' => NULL,
+      ),
     ),
   );
 }
@@ -66,11 +119,7 @@ function esign_field_widget_info() {
  */
 function esign_field_widget_settings_form($field, $instance) {
   $widget = $instance['widget'];
-  $settings = esign_field_widget_info() ['esign_signature_widget'] ['settings'];
-
-  if (isset($widget['settings']['advanced_settings'])) {
-    $settings = array_merge($settings, $widget['settings']['advanced_settings']);
-  }
+  $settings = esign_widget_settings($instance);
 
   $form = array();
 
@@ -83,32 +132,32 @@ function esign_field_widget_settings_form($field, $instance) {
     );
 
     $form['advanced_settings']['dotSize'] = array(
-      '#type' => 'textfield',
+      '#type' => 'number',
+      '#step' => 'any',
+      '#min' => 0,
       '#title' => t('Dot Size'),
       '#default_value' => $settings['dotSize'],
-      '#element_validate' => array('element_validate_number'),
       '#required' => TRUE,
-      '#size' => 5,
       '#description' => t('Radius of a single dot.'),
     );
 
     $form['advanced_settings']['minWidth'] = array(
-      '#type' => 'textfield',
+      '#type' => 'number',
+      '#step' => 'any',
+      '#min' => 0,
       '#title' => t('Minimum Width'),
       '#default_value' => $settings['minWidth'],
-      '#element_validate' => array('element_validate_number'),
       '#required' => TRUE,
-      '#size' => 5,
       '#description' => t('Minimum width of a line'),
     );
 
     $form['advanced_settings']['maxWidth'] = array(
-      '#type' => 'textfield',
+      '#type' => 'number',
+      '#step' => 'any',
+      '#min' => 0,
       '#title' => t('Maximum Width'),
       '#default_value' => $settings['maxWidth'],
-      '#element_validate' => array('element_validate_number'),
       '#required' => TRUE,
-      '#size' => 5,
       '#description' => t('Maximum width of a line.'),
     );
 
@@ -131,12 +180,12 @@ function esign_field_widget_settings_form($field, $instance) {
     );
 
     $form['advanced_settings']['velocityFilterWeight'] = array(
-      '#type' => 'textfield',
+      '#type' => 'number',
+      '#step' => 'any',
+      '#min' => 0,
       '#title' => t('Velocity Filter Weight'),
       '#default_value' => $settings['velocityFilterWeight'],
-      '#element_validate' => array('element_validate_number'),
       '#required' => TRUE,
-      '#size' => 5,
       '#description' => t('Weight used to modify new velocity based on the previous velocity.'),
     );
 
@@ -173,8 +222,7 @@ function esign_field_widget_settings_form($field, $instance) {
  * Implements hook_field_widget_form().
  */
 function esign_field_widget_form(&$form, &$form_state, $field, $instance, $langcode, $items, $delta, $element) {
-  // Parse the settings into a string.
-  $settings = $instance['widget']['settings']['advanced_settings'];
+  $settings = esign_widget_settings($instance);
 
   // We only need this for this field.
   switch ($instance['widget']['type']) {
@@ -186,6 +234,46 @@ function esign_field_widget_form(&$form, &$form_state, $field, $instance, $langc
       break;
   }
   return $element;
+}
+
+/**
+ * Returns a widget instance's settings, with the defaults filled in.
+ *
+ * The settings form nests the values under 'advanced_settings', while
+ * hook_field_widget_info() declares the defaults at the top level, so an
+ * instance whose widget settings were never saved has no 'advanced_settings'.
+ *
+ * @param array $instance
+ *   The field instance.
+ *
+ * @return array
+ *   Signature Pad options plus 'toDataURL', 'hide_name' and 'hide_title'.
+ */
+function esign_widget_settings(array $instance) {
+  $info = esign_field_widget_info();
+  $settings = $info['esign_signature_widget']['settings'];
+  if (!empty($instance['widget']['settings']['advanced_settings']) && is_array($instance['widget']['settings']['advanced_settings'])) {
+    $settings = array_merge($settings, $instance['widget']['settings']['advanced_settings']);
+  }
+  return $settings;
+}
+
+/**
+ * Implements hook_field_presave().
+ *
+ * The widget validates signatures, but entities saved in code (imports,
+ * services, scripts) never reach it, so an invalid value is dropped here too.
+ */
+function esign_field_presave($entity_type, $entity, $field, $instance, $langcode, &$items) {
+  foreach ($items as $delta => $item) {
+    if (!empty($item['esignature']) && !esign_signature_is_valid($item['esignature'])) {
+      $items[$delta]['esignature'] = '';
+      watchdog('esign', 'An invalid signature in %field on @type was not saved.', array(
+        '%field' => $field['field_name'],
+        '@type' => $entity_type,
+      ), WATCHDOG_WARNING);
+    }
+  }
 }
 
 /**
@@ -210,13 +298,11 @@ function esign_field_formatter_view($entity_type, $entity, $field, $instance, $l
     case 'esign_formatter':
       foreach ($items as $key => $value) {
         $element[$key] = array(
-          '#type' => 'markup',
-          '#markup' => t('<div class="esignature"><img src="@signature" alt="@signer_name" /></div><div class="signer_name">@signer_name</div><div class="signer_title">@signer_title</div><div class="created">@created</div><br/>', array(
-            '@signature' => $value['esignature'],
-            '@signer_name' => $value['signer_name'],
-            '@signer_title' => $value['signer_title'],
-            '@created' => format_date($value['created']),
-          )),
+          '#theme' => 'esign_signature',
+          '#esignature' => $value['esignature'] ?? '',
+          '#signer_name' => $value['signer_name'] ?? '',
+          '#signer_title' => $value['signer_title'] ?? '',
+          '#created' => $value['created'] ?? NULL,
         );
       }
       break;
@@ -264,39 +350,55 @@ function esign_form_process($element, $form_state, $complete_form = array()) {
 }
 
 /**
- * Callback for the signature form base.
+ * Builds the signature box, hidden value and signer fields of an element.
  *
- * @todo: Elimnate extraneous JS code.
+ * Shared by the field widget and the esign_signature Form API element.
+ *
+ * @param string $langcode
+ *   The language of the field values.
+ * @param array $items
+ *   The field's stored values (field widget), or an empty array (Form API
+ *   element, which takes its stored values from #default_value instead).
+ * @param int|string $delta
+ *   The field delta, or the element's name for the Form API element.
+ * @param array $element
+ *   The element to build on.
+ * @param array $settings
+ *   Signature Pad options plus 'toDataURL', 'hide_name' and 'hide_title'.
+ *
+ * @return array
+ *   The built element.
  */
 function esign_signature_form_base($langcode, $items, $delta, $element, $settings) {
-  $field_name = $element['#field_name'];
-
-  if (isset($element['#field_name'])) {
-    $field_name = $element['#field_name'] . '[' . $langcode . '][' . $delta . ']';
+  // The stored signature, for keeping its signing time when it is unchanged.
+  $stored = array();
+  if (isset($items[$delta]) && is_array($items[$delta])) {
+    $stored = $items[$delta];
   }
-  else {
-    $field_name = $element['#name'];
+  elseif (isset($element['#default_value']) && is_array($element['#default_value'])) {
+    $stored = $element['#default_value'];
   }
+  $element['#esign_stored'] = array(
+    'esignature' => isset($stored['esignature']) ? (string) $stored['esignature'] : '',
+    'created' => !empty($stored['created']) ? (int) $stored['created'] : NULL,
+  );
 
-  $title = t('Signature');
-  if (isset($element['#title']) && $element['#title']) {
-    $title = check_plain($element['#title']);
-  }
+  // Core filters form element titles with filter_xss_admin() when it renders
+  // the label, and callers pass titles already escaped or filtered.
+  $title = !empty($element['#title']) ? $element['#title'] : t('Signature');
 
-  // Load the signature pad JS from CDN.
-  backdrop_add_js('https://cdn.jsdelivr.net/npm/signature_pad@4.1.7/dist/signature_pad.umd.min.js');
-  backdrop_add_js(backdrop_get_path('module', 'esign') . '/js/esign.js');
+  // Attached rather than added, so the scripts load again when a cached form
+  // is rebuilt (multi-page webforms, AJAX).
+  $element['#attached']['library'][] = array('esign', 'esign');
 
   $description = '';
-  if ($element['#description']) {
-    $description = t('<div class="description">!description</div>', array(
-      '!description' => str_replace("\r\n", "<br />", $element['#description']),
-    ));
+  if (!empty($element['#description'])) {
+    $description = '<div class="description">' . str_replace("\r\n", '<br />', filter_xss_admin($element['#description'])) . '</div>';
   }
-  $markup = '<div class="esign_panel esign_panel_' . $delta . '" data-signature="' . urlencode(isset($items[$delta]['esignature']) ? $items[$delta]['esignature'] : '') . '">' . $description . '<canvas></canvas></div>';
+  $markup = '<div class="esign_panel esign_panel_' . check_plain($delta) . '">' . $description . '<canvas></canvas></div>';
 
   $element['esignature_panel'] = array(
-    '#prefix' => '<div class="esign_container" data-settings=\'' . json_encode($settings) . '\'>',
+    '#prefix' => '<div class="esign_container"' . backdrop_attributes(array('data-settings' => json_encode($settings))) . '>',
     '#type' => 'item',
     '#title' => $title,
     '#markup' => $markup,
@@ -310,42 +412,210 @@ function esign_signature_form_base($langcode, $items, $delta, $element, $setting
     '#default_value' => isset($items[$delta]['esignature']) ? $items[$delta]['esignature'] : '',
   );
 
-  if ($settings['hide_name'] == FALSE) {
+  if (empty($settings['hide_name'])) {
     $element['signer_name'] = array(
       '#type' => 'textfield',
       '#title' => t('Signer Name'),
       '#default_value' => isset($items[$delta]['signer_name']) ? $items[$delta]['signer_name'] : '',
-      '#required' => $element['#required'],
+      '#required' => !empty($element['#required']),
       '#size' => 60,
-      '#attributes' => array('maxlength' => 255),
+      '#maxlength' => 255,
     );
   }
 
-  if ($settings['hide_title'] == FALSE) {
+  if (empty($settings['hide_title'])) {
     $element['signer_title'] = array(
       '#type' => 'textfield',
       '#title' => t('Signer Title'),
       '#default_value' => isset($items[$delta]['signer_title']) ? $items[$delta]['signer_title'] : '',
-      '#required' => $element['#required'],
+      '#required' => !empty($element['#required']),
       '#size' => 60,
-      '#attributes' => array('maxlength' => 255),
+      '#maxlength' => 255,
     );
   }
 
+  // The signing time is set on the server, in esign_signature_validate(); a
+  // time posted by the browser could be anything.
   $element['created'] = array(
-    '#type' => 'hidden',
-    '#default_value' => isset($items[$delta]['created']) ? $items[$delta]['created'] : strtotime('now'),
-    '#suffix' => '</div>',
-    '#attributes' => array(
-      'class' => array('signature-created'),
-    ),
+    '#type' => 'value',
+    '#value' => $element['#esign_stored']['created'],
   );
 
+  $element['esign_container_end'] = array(
+    '#markup' => '</div>',
+  );
+
+  // Form API element: carry its default or submitted values into the
+  // children. Only the known keys, so posted extras create no elements.
   if (isset($element['#value']) && is_array($element['#value'])) {
-    foreach ($element['#value'] as $field_name => $default_value) {
-      $element[$field_name]['#default_value'] = $default_value;
+    foreach (array('esignature', 'signer_name', 'signer_title') as $key) {
+      if (isset($element[$key]) && isset($element['#value'][$key]) && is_string($element['#value'][$key])) {
+        $element[$key]['#default_value'] = $element['#value'][$key];
+      }
     }
   }
 
+  // Webform defers validation: it marks its components #validated and checks
+  // them later in a form-level handler, which its Previous button skips. The
+  // children must be deferred too, or core's required check on the signer
+  // fields blocks Previous. esign_signature_validate() checks them instead.
+  if (!empty($element['#validated'])) {
+    foreach (array('signer_name', 'signer_title') as $key) {
+      if (isset($element[$key])) {
+        $element[$key]['#validated'] = TRUE;
+      }
+    }
+  }
+
+  $element['#element_validate'][] = 'esign_signature_validate';
+
   return $element;
+}
+
+/**
+ * Element validator: checks the signature and sets its signing time.
+ *
+ * Refuses anything that is not a base64 PNG, JPEG or SVG data URL within
+ * ESIGN_MAX_LENGTH, so a crafted post cannot store an external image URL or
+ * an oversized value. The signing time is the stored one when the signature
+ * is unchanged, otherwise the time of this request.
+ *
+ * @param array $element
+ *   The element built by esign_signature_form_base().
+ * @param array $form_state
+ *   The form state.
+ */
+function esign_signature_validate(array $element, array &$form_state) {
+  $values = backdrop_array_get_nested_value($form_state['values'], $element['#parents']);
+  if (!is_array($values)) {
+    return;
+  }
+  $signature = isset($values['esignature']) && is_string($values['esignature']) ? $values['esignature'] : '';
+
+  // Signer fields deferred by esign_signature_form_base() skipped core's
+  // required and length checks, so make them here.
+  foreach (array('signer_name', 'signer_title') as $key) {
+    if (!empty($element[$key]['#validated'])) {
+      $text = isset($values[$key]) && is_string($values[$key]) ? trim($values[$key]) : '';
+      // The titles are this module's own t() strings, so @ is enough.
+      $args = array('@name' => $element[$key]['#title'], '%max' => 255);
+      if (!empty($element[$key]['#required']) && $text === '') {
+        form_error($element[$key], t('@name field is required.', $args));
+      }
+      elseif (backdrop_strlen($text) > 255) {
+        form_error($element[$key], t('@name cannot be longer than %max characters.', $args));
+      }
+    }
+  }
+
+  if ($signature !== '' && !esign_signature_is_valid($signature)) {
+    form_error($element, t('The signature could not be read. Clear it and sign again.'));
+    return;
+  }
+
+  $stored = $element['#esign_stored'];
+  if ($signature === '') {
+    $created = NULL;
+  }
+  elseif ($signature === $stored['esignature'] && !empty($stored['created'])) {
+    $created = $stored['created'];
+  }
+  else {
+    $created = REQUEST_TIME;
+  }
+  form_set_value($element['created'], $created, $form_state);
+
+  // Form API element: keep only the known keys of the submitted value. (A
+  // field widget's value is filtered by Field API, and may carry _weight.)
+  if (isset($element['#type']) && $element['#type'] === 'esign_signature') {
+    $clean = array();
+    foreach (array('esignature', 'signer_name', 'signer_title') as $key) {
+      if (isset($values[$key]) && is_string($values[$key])) {
+        $clean[$key] = $values[$key];
+      }
+    }
+    $clean['created'] = $created;
+    form_set_value($element, $clean, $form_state);
+  }
+}
+
+/**
+ * Checks that a value is a signature image this module could have produced.
+ *
+ * @param string $data_url
+ *   The submitted value.
+ *
+ * @return bool
+ *   TRUE for a base64 PNG, JPEG or SVG data URL no longer than
+ *   ESIGN_MAX_LENGTH.
+ */
+function esign_signature_is_valid($data_url) {
+  if (!is_string($data_url) || strlen($data_url) > ESIGN_MAX_LENGTH) {
+    return FALSE;
+  }
+  if (!esign_signature_is_image_url($data_url)) {
+    return FALSE;
+  }
+  $payload = substr($data_url, strpos($data_url, ',') + 1);
+  return $payload !== '' && base64_decode($payload, TRUE) !== FALSE;
+}
+
+/**
+ * Checks that a value starts as an image data URL, cheaply, for output.
+ *
+ * @param string $data_url
+ *   A stored or submitted signature.
+ *
+ * @return bool
+ *   TRUE when it begins with a PNG, JPEG or SVG base64 data URL header.
+ */
+function esign_signature_is_image_url($data_url) {
+  if (!is_string($data_url)) {
+    return FALSE;
+  }
+  $headers = array(
+    'data:image/png;base64,',
+    'data:image/jpeg;base64,',
+    'data:image/svg+xml;base64,',
+  );
+  foreach ($headers as $header) {
+    if (strncmp($data_url, $header, strlen($header)) === 0) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/**
+ * Returns HTML for a stored signature: the image, signer and date.
+ *
+ * The image is only output when the value is an image data URL, so values
+ * stored before validation existed cannot point the browser elsewhere.
+ *
+ * @param array $variables
+ *   An associative array containing:
+ *   - esignature: The signature as a data URL.
+ *   - signer_name: The signer's name.
+ *   - signer_title: The signer's title.
+ *   - created: Unix timestamp of the signing, or NULL.
+ *
+ * @return string
+ *   The HTML.
+ *
+ * @ingroup themeable
+ */
+function theme_esign_signature(array $variables) {
+  $output = '';
+  if (esign_signature_is_image_url($variables['esignature'])) {
+    // t() with @ escapes the name once, so the alt is built here rather than
+    // through backdrop_attributes(), which would escape it again.
+    $alt = $variables['signer_name'] !== '' ? t('Signature of @name', array('@name' => $variables['signer_name'])) : t('Signature');
+    $output .= '<div class="esignature"><img src="' . check_plain($variables['esignature']) . '" alt="' . $alt . '" /></div>';
+  }
+  $output .= '<div class="signer_name">' . check_plain($variables['signer_name']) . '</div>';
+  $output .= '<div class="signer_title">' . check_plain($variables['signer_title']) . '</div>';
+  if (!empty($variables['created'])) {
+    $output .= '<div class="created">' . format_date($variables['created']) . '</div>';
+  }
+  return $output . '<br />';
 }

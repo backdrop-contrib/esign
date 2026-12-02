@@ -10,12 +10,15 @@ script, into Backdrop CMS for both nodes (content) and the Field API (FAPI).
  * Configuration
  * Troubleshooting
  * FAQ
+ * Security
  * Maintainers
 
 # REQUIREMENTS
-It requires the following third-party library:
+No other modules or downloads are needed for the field. The E-Sign Field for
+Webform submodule needs Webform 4.x; Webform Validation is optional.
 
- * Signature Pad 4.1.7+ https://github.com/szimek/signature_pad Loaded via CDN
+The module includes Signature Pad 5.1.8 (https://github.com/szimek/signature_pad,
+MIT licence) in `library/signature_pad`, so no external script is loaded.
 
 # RECOMMENDED MODULES
  None
@@ -41,11 +44,22 @@ Install this module using the official Backdrop CMS instructions at https://docs
 
 # FAQ
 Q: The signature field isn't working!
-A: Please make sure you're using the correct version of Signature Pad.
+A: Check the browser console for JavaScript errors, and that nothing (a theme
+or another module) hides `canvas` elements.
 
 * To submit bug reports and feature suggestions, or to track changes:
     https://github.com/backdrop-contrib/esign/issues
 
+
+# Security
+
+Reviewed on 2 December 2026 for the kinds of vulnerability reported in the
+Drupal security advisories of 7 October to 25 November 2026. Those advisories
+were for Drupal 10/11 and do not apply to Backdrop directly; this module was
+checked for the same classes of mistake.
+
+Please report security issues privately to security@backdropcms.org, not in
+the issue queue.
 
 # Current Maintainer(s):
 - Steve Moorhouse (albanycomputers) https://github.com/albanycomputers
